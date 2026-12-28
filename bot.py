@@ -1,17 +1,22 @@
-# pip install aiogram
+# pip install aiogram telethon
 # Запуск: python bot.py
 import asyncio
 import random
 import re
 
 import aiohttp
+from telethon import TelegramClient, errors, functions
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command
 from aiogram.types import CallbackQuery, Message, InlineKeyboardButton as Btn, InlineKeyboardMarkup as Kb
 
 TOKEN = "9294345644:AAE2ozX-bd5C4ntImKAWWITUxxsmRfRb6oY"
 OWNER_ID = 7383168722
-DELAY = 1.0   # пауза между проверками, не ставь меньше: забанят по IP
+API_ID = 0       # взять на https://my.telegram.org -> API development tools
+API_HASH = ""    # там же
+WANT = 5         # сколько свободных искать
+BATCH = 8        # сколько юзов одновременно отсеивать через t.me
+API_DELAY = 2.0  # пауза между точными проверками, меньше не ставь: лимиты Telegram
 
 WORDS = """
 vexlorn morvane ghastly nocturn duskborn grivell zavriel kryvane sombrex raventh voidmere drayven skelter velmora
@@ -105,7 +110,7 @@ LUV_EXTRA = """drunk fiend crack saint ghost angel blind drain grave spell stain
 chaos habit mania drama scene night dirty toxic whore devil gloss cruel delir bliss wrong error mercy venge
 haunt bleak paris miami"""
 
-NAME_RE = re.compile(r"^[a-z][a-z0-9_]{4,31}$")
+NAME_RE = re.compile(r"^(?!.*__)[a-z][a-z0-9_]{3,30}[a-z0-9]$")
 
 
 def build_names() -> set:
@@ -124,6 +129,9 @@ length = {"value": 0}         # 0 = любая 5-8
 stop = asyncio.Event()
 lock = asyncio.Lock()
 dp = Dispatcher()
+# аккаунт, через который идёт точная проверка (боту этот метод недоступен)
+user = TelegramClient("checker", API_ID, API_HASH, flood_sleep_threshold=0)
+flood = {"until": 0.0}        # до какого времени Telegram просил подождать
 dp.message.filter(F.from_user.id == OWNER_ID)
 dp.callback_query.filter(F.from_user.id == OWNER_ID)
 
@@ -139,7 +147,7 @@ def menu() -> Kb:
     return Kb(inline_keyboard=[
         row,
         [Btn(text=("✅ " if cur == 0 else "") + "Любая 5-8", callback_data="len:0")],
-        [Btn(text="🔎 Найти 3", callback_data="find"), Btn(text="⏹ Стоп", callback_data="stop")],
+        [Btn(text=f"🔎 Найти {WANT}", callback_data="find"), Btn(text="⏹ Стоп", callback_data="stop")],
         [Btn(text="♻️ Проверять заново", callback_data="reset")],
     ])
 
@@ -148,28 +156,27 @@ def status_text() -> str:
     return f"Выбери длину и жми «Найти».\nОсталось непроверенных: {len(pool())}"
 
 
-async def is_free(http: aiohttp.ClientSession, name: str):
-    """True = свободен, False = занят/на Fragment, None = не удалось проверить."""
+async def maybe_free(http: aiohttp.ClientSession, name: str):
+    """Быстрый отсев. False = точно занят, True = надо проверить точно, None = ошибка сети."""
     try:
         async with http.get(f"https://t.me/{name}") as r:
             if r.status != 200:
                 return None
             page = await r.text()
-        if "tgme_page_title" in page:
-            return False
-        if "tgme_page" not in page:
-            return None
-        url = f"https://fragment.com/username/{name}"
-        async with http.get(url, allow_redirects=False) as r:
-            if r.status in (301, 302, 303, 307):
-                return "query=" in r.headers.get("Location", "") or None
-            if r.status != 200:
-                return None
-            page = await r.text()
-        m = re.search(r"tm-section-header-status[^>]*>\s*([^<]+?)\s*<", page)
-        return m.group(1).lower() == "unavailable" if m else None
     except (aiohttp.ClientError, asyncio.TimeoutError):
         return None
+    if "tgme_page_title" in page:
+        return False
+    return True if "tgme_page" in page else None
+
+
+async def can_set(name: str) -> bool:
+    """Точная проверка: True только если юз реально можно поставить."""
+    try:
+        return await user(functions.account.CheckUsernameRequest(name))
+    except errors.BadRequestError:
+        # занят, запрещён или продаётся на Fragment
+        return False
 
 
 @dp.message(Command("start"))
@@ -214,43 +221,70 @@ async def find(c: CallbackQuery):
         return
     async with lock:
         await c.answer()
+        loop = asyncio.get_running_loop()
+        left = int(flood["until"] - loop.time())
+        if left > 0:
+            await c.message.answer(f"⏳ Telegram просит подождать ещё {left // 60 + 1} мин.")
+            return
         stop.clear()
         msg = await c.message.answer("🔎 Ищу...")
         candidates = pool()
         random.shuffle(candidates)
-        found, errors, done = [], 0, 0
+        found, done, bad_batches, note = [], 0, 0, ""
         timeout = aiohttp.ClientTimeout(total=15)
         async with aiohttp.ClientSession(timeout=timeout, headers={"User-Agent": "Mozilla/5.0"}) as http:
-            for name in candidates:
-                if stop.is_set() or len(found) == 3:
+            for i in range(0, len(candidates), BATCH):
+                if stop.is_set() or len(found) >= WANT or note:
                     break
-                result = await is_free(http, name)
-                done += 1
-                if result is None:
-                    errors += 1
-                    if errors >= 10:
-                        break
+                batch = candidates[i:i + BATCH]
+                results = await asyncio.gather(*(maybe_free(http, n) for n in batch))
+
+                if all(r is None for r in results):
+                    bad_batches += 1
+                    if bad_batches >= 3:
+                        note = "⚠️ t.me не отвечает или ограничил запросы. Попробуй позже."
                     await asyncio.sleep(5)
                     continue
-                errors = 0
-                checked.add(name)
-                if result:
-                    found.append(name)
-                if done % 10 == 0:
-                    try:
-                        await msg.edit_text(f"🔎 Проверено {done}, найдено {len(found)}/3")
-                    except Exception:
-                        pass
-                await asyncio.sleep(DELAY)
+                bad_batches = 0
+
+                for name, result in zip(batch, results):
+                    if stop.is_set() or len(found) >= WANT:
+                        break
+                    if result is None:
+                        continue
+                    if result:
+                        try:
+                            free = await can_set(name)
+                        except errors.FloodWaitError as e:
+                            flood["until"] = loop.time() + e.seconds
+                            note = f"⏳ Лимит Telegram: подожди {e.seconds // 60 + 1} мин."
+                            break
+                        except Exception as e:
+                            print("Ошибка проверки:", e)
+                            note = "⚠️ Ошибка проверки, подробности в консоли."
+                            break
+                        if free:
+                            found.append(name)
+                        await asyncio.sleep(API_DELAY)
+                    checked.add(name)
+                    done += 1
+
+                try:
+                    await msg.edit_text(f"🔎 Проверено {done}, найдено {len(found)}/{WANT}")
+                except Exception:
+                    pass
+                await asyncio.sleep(0.5)
+
         text = "\n".join(f"✅ @{n}" for n in found) or "Свободных не нашёл."
-        if errors >= 10:
-            text += "\n⚠️ Сайты не отвечают или ограничили запросы. Подожди и попробуй позже."
+        if note:
+            text += "\n" + note
         await msg.edit_text(f"{text}\n\nПроверено: {done}")
         await c.message.answer(status_text(), reply_markup=menu())
 
 
 async def main():
     print(f"Юзернеймов в базе: {len(NAMES)}")
+    await user.start()  # при первом запуске спросит номер и код в консоли
     await dp.start_polling(Bot(TOKEN))
 
 
